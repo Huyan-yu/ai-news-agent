@@ -1,97 +1,123 @@
-﻿# 每日 AI 新闻简报 Agent
+# 每日 AI 新闻简报 Agent
 
-基于 Anthropic 兼容接口（`ANTHROPIC_BASE_URL` + `AGNES_API_KEY`）+ 手写 ReAct /
-function-calling 循环的 AI 新闻 Agent。
+LLM 自主驱动的个人 AI 新闻 Agent：聚合 8 个 RSS/Atom 源，由手写 ReAct / function-calling 循环决定读什么、搜什么、写什么，每天生成一份 AI 新闻简报和推送信封。
 
-## 架构
+![Python](https://img.shields.io/badge/Python-3776AB?style=flat-square&logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white)
+![LLM Agent](https://img.shields.io/badge/LLM-Agent-6E56CF?style=flat-square)
 
-- **工具层**（`agent_tools.py`）：`list_dir` / `read_file` / `search_content` /
-  `write_file` / `bash` 共 5 个工具，全部带路径沙箱（outbox / briefings / logs）
-  与 bash 网络/危险命令拦截。
-- **LLM 循环**（`agent_loop.py` + `llm_client.py`）：纯 function calling 循环，
-  工具选择、调用次数、何时结束全部由模型（`agnes-3.0-flash`）决定，不写死线性流程。
-  每一步的 LLM 输入/输出与工具调用都记录到 `logs/trace-YYYY-MM-DD.json`，可供 UI 回放。
-- **新闻引擎**（`news_engine.py`）：多源聚合（OpenAI / Verge / Ars / MIT Tech Review /
-  Google / Microsoft Research 等 8 个 RSS/Atom 源），清洗后按日期落到
-  `outbox/today/YYYY-MM-DD.json`。
-- **编排**（`orchestrator.py`）：确定性抓取 + 让模型自主完成筛选/摘要/写简报/
-  写推送信封，跑完后把路径与工具调用统计返回。
-- **调度**（`scheduler.py`）：独立进程，每天 `delivery.time` 自动触发一次
-  `orchestrator.run_daily()`。
-- **数据库**（`database.py` + `db.sql`）：SQLite 层，首次连接自动执行 `db.sql` 建表，
-  并把已有 `profile.json` 迁移进 `subscriptions` 表；每次 `run_daily` 把 LLM 轮数/工具调用/
-  抓取条数落进 `briefings` 表。运行时 `db/news.db` 不进仓库（`.gitignore` 排除）。
-- **API + 前端**（`app.py` + `static/index.html`）：FastAPI 单页应用，三个标签页：
-  ① 订阅偏好（身份 + 话题/关键词/排除词/语言/每份条数/推送时间），
-  ② 历史简报（列表 + 正文查看），③ 生成 & 推送（手动触发 + 推送信封）。
-  数据库侧另有 `/api/subscriptions`、`/api/briefings/db`、`/api/db/stats`。
+## 为什么做这个
 
-## 运行
+常见的新闻聚合是「抓取 → 固定模板 → 拼接」。这个项目把中间的**筛选、分组、摘要、排版、写文件**交给模型，在工具调用循环里自主完成，练习四件事：
 
-```bat
-cd ai-news-agent
-:: Windows 一键起环境 (建 venv + 装依赖 + 起 Web)
-setup.bat
-:: 或手动
-pip install -r requirements.txt
-python app.py        # http://127.0.0.1:8000
-python scheduler.py  # 常驻调度器, 每天按 delivery.time 自动生成并推送
+- 让模型自己决定调用哪个工具、调用几次、何时停止
+- 为文件读写设置路径沙箱，并限制 shell 的网络访问
+- 失败可恢复：单个新闻源无法访问时不中断整个任务
+- 全过程可追溯：每一步的模型输出与工具调用都记录到 trace 文件
+
+## 工作流
+
+```text
+8 个 RSS/Atom 源
+      │  news_engine：抓取 + 清洗 + 容错（确定性步骤）
+      ▼
+outbox/today/YYYY-MM-DD.json
+      │  orchestrator：构造提示词 + 启动 ReAct 循环
+      ▼
+模型自主调用工具（list_dir / read_file / search_content / write_file / bash）
+      │
+      ├─▶ briefings/YYYY-MM-DD.md      每日简报（Markdown）
+      ├─▶ outbox/YYYY-MM-DD.json       推送信封
+      └─▶ logs/trace-YYYY-MM-DD.json   每步 LLM/工具调用轨迹
 ```
+
+抓取是快而稳的确定性步骤；模型负责需要判断的部分。`MAX_ROUNDS = 12` 只是防止死循环的安全上限。
+
+## 核心能力
+
+- **多源聚合**：OpenAI、Hugging Face、Anthropic、MIT Tech Review、The Verge、Ars Technica、Google AI Blog、Microsoft Research 共 8 个 RSS/Atom 源
+- **手写 ReAct 循环**：`agent_loop.py` 直接调用 Anthropic 兼容的 `/v1/messages` 工具协议，不依赖 Agent 框架；工具选择、调用次数和终止都由模型决定
+- **路径约束与命令限制**：读写/检索工具限定在 `outbox / briefings / logs` 三个目录；`bash` 默认在 `briefings/` 下执行，并拒绝 `curl` / `wget` / `fetch` 等网络抓取命令
+- **Web 控制台**：FastAPI 单页应用，包含订阅偏好、历史简报、手动生成与推送信封（本地）三个视图
+- **SQLite 记录**：`subscriptions` 存订阅配置，`briefings` 存每次运行的 LLM 轮数、工具调用数与新闻条数
+- **定时调度**：`scheduler.py` 常驻运行，按配置的 `delivery.time` 每天触发一次
+- **数据说明**：抓取时会记录不可达的源；简报正文包含 Top 3、按话题分组、关键词命中与数据说明
+
+## 快速开始
+
+环境：Python 3.10+。
 
 ```bash
-# Linux / macOS 一键起环境
-./run.sh
-# 或手动
 pip install -r requirements.txt
-python app.py
+
+# 配置模型（密钥只走环境变量）
+export AGNES_API_KEY="你的 key"
+# 可选：
+# export ANTHROPIC_BASE_URL="https://apihub.agnes-ai.com"
+# export ANTHROPIC_MODEL="agnes-3.0-flash"
 ```
 
-- 简报正文：`briefings/YYYY-MM-DD.md`
-- 推送信封：`outbox/YYYY-MM-DD.json`
-- 工具调用轨迹：`logs/trace-YYYY-MM-DD.json`
-- 数据库：`db/news.db`（运行时生成，不进仓库；建表脚本 `db.sql` 保留在仓库）
+Windows 也可以直接运行 `setup.bat`（建虚拟环境 + 装依赖 + 启动 Web）；Linux / macOS 对应 `./run.sh`。
 
-## 前置条件
+```bash
+python app.py        # http://127.0.0.1:8000
+python scheduler.py  # 常驻调度器，每天按 delivery.time 自动生成
+```
 
-- Python 3.10+，`fastapi`、`uvicorn`、`requests`（见 `requirements.txt`）
-- 环境变量（密钥走环境变量，不硬编码）：
-  - `AGNES_API_KEY` 或 `OPENAI_API_KEY` —— LLM 密钥
-  - `ANTHROPIC_BASE_URL`（默认 `https://apihub.agnes-ai.com`）
-  - 可选 `ANTHROPIC_MODEL`（默认 `agnes-3.0-flash`）
-- 缺密钥时 LLM 调用会明确报 `LLMError`，不会把密钥写死进代码或日志。
+常用接口：
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| `GET` / `POST` | `/api/profile` | 读取 / 保存订阅偏好 |
+| `GET` | `/api/briefings` | 历史简报列表 |
+| `POST` | `/api/run` | 手动触发一次完整任务 |
+| `GET` | `/api/push` | 最近的推送信封 |
+| `GET` | `/api/db/stats` | SQLite 中的订阅/简报统计 |
+
+## 一次运行记录
+
+- 工具调用顺序示例：`read_file(outbox/today/…)` → `write_file(briefings/…)` → `write_file(outbox/…)` → `bash(echo pushed …)`，顺序由模型决定
+- 简报结构：Top 3 / 按话题分组 / 关键词命中 / 数据说明
+- 源可达性：8 个源中多数可达；个别失败时会在简报的数据说明中标注
+- 数据库落表：一次 `run_daily` 后 `briefings` 表新增一条记录
 
 ## 设计要点
 
-- **LLM 自主**：抓取是确定性步骤（快而稳），但"读哪些文件、按什么关键词搜、
-  写哪几份文件、何时停止"全部由模型在 `react_loop` 里自行决定，`MAX_ROUNDS=12`
-  只是安全上限。
-- **沙箱**：`safe_path` 把相对路径约束在三个沙箱根内；`bash` 工具用正则拒绝
-  `curl/wget`，并限制 `cwd=briefings/`，防止模型破坏环境。
-- **容错**：源不可达时跳过并在简报"数据说明"中如实标注；全部不可达时仍生成
-  一份"数据受限"简报。
-- **可扩展**：推送渠道在 `profile.delivery.channel` 中预留，当前默认 `outbox`
-  （本地文件），后续可加 email / webhook。
+- **确定性抓取 + 自主编排**：新闻收集不交给模型，减少不可控；模型专注筛选、总结和写文件
+- **路径与命令边界**：路径校验、只暴露 5 个固定工具、`bash` 固定工作目录与网络抓取拦截，降低 Agent 误操作风险
+- **容错**：单个源失败不影响整体流程；模型能读到错误信息并写进数据说明
+- **可扩展**：`profile.delivery.channel` 预留了推送渠道，当前默认写入本地 `outbox` 信封
+- **可追溯**：trace 文件记录每一步的模型输出与工具调用（工具结果保留前 200 字摘要），方便排查问题
 
-## 合规约束 · 达标情况
+## 项目结构
 
-> 本节对应项目交付时"所有选项共同约束"的逐项核对。
+```text
+agent_loop.py       ReAct / function-calling 循环
+agent_tools.py      5 个工具与沙箱
+llm_client.py       Anthropic 兼容接口封装（映射工具调用）
+orchestrator.py     抓取 → 提示词 → ReAct → 结果落表
+news_engine.py      8 个 RSS/Atom 源聚合与清洗
+scheduler.py        每日定时触发
+app.py              FastAPI 入口（静态前端 + JSON API）
+static/index.html   单页控制台
+database.py         SQLite 初始化与读写
+db.sql              建表 SQL
+requirements.txt    Python 依赖
+```
 
-| 项 | 要求 | 状态 |
-| --- | --- | --- |
-| Git | 使用 Git 进行版本管理，保留提交历史 | 本地 git 仓库，完整提交历史（工具层→ReAct→新闻引擎→调度→Web→SQLite/建表/一键脚本），远程 `origin` 已推 `main` |
-| 配置 | 密钥走环境变量，不得硬编码 | 全文检索确认代码内无 `ghp_` / `github_pat` / API key / 个人邮箱等硬编码；LLM 密钥仅从 `AGNES_API_KEY`/`OPENAI_API_KEY` 环境变量读取 |
-| 依赖 | 提供依赖清单，能一键起环境 | `requirements.txt`（fastapi/uvicorn/requests）+ 一键脚本 `setup.bat`（Windows）/ `run.sh`（Linux/macOS）；等价命令 `pip install -r requirements.txt && python app.py` |
-| 数据库 | 提供建表 SQL 或 migration 脚本 | `db.sql`（CREATE TABLE：`subscriptions` / `briefings` / 索引）+ `database.py` 运行时自动 migration；生成的 `db/news.db` 由 `.gitignore` 排除 |
+## 工程与可复现性
 
-### 补充说明
-- 若本地 remote URL 中曾包含个人凭据（GitHub token 等），推送前请 `git remote set-url origin https://github.com/<user>/ai-news-agent.git` 清掉 URL 里的 token。
-- 本仓库为 public；如需私有或加入 `profile.json`（用户身份/订阅偏好），在 GitHub 设置仓库可见性即可。
+| 项 | 做法 |
+|---|---|
+| 密钥 | 从环境变量读取，不写入代码和日志；缺少密钥时报 `LLMError` |
+| 依赖 | `requirements.txt` + Windows `setup.bat` / Unix `run.sh` |
+| 数据库 | `db.sql` 建表，`database.py` 首次连接自动初始化；运行时数据库不进仓库 |
+| 调度 | 独立进程，按订阅中的 `delivery.time` 触发 |
+| 日志/产物 | 简报、推送信封、trace 分别落盘，路径可预期 |
 
-## 实测
+## 已知限制
 
-- 工具调用：`read_file(outbox/today/…)` → `write_file(briefings/…)` →
-  `write_file(outbox/…)` → `bash(echo pushed …)`，模型自行决定顺序。
-- 简报质量：Top 3 + 按话题分组 + 关键词命中 + 数据说明，四个区块，中文。
-- 源可达性：8 个源中多数可达，个别源不可达时已在简报中如实标注。
-- 数据库落表：一次 `run_daily` 后 `briefings` 表新增记录，`/api/db/stats` 返回
-  `{"subscriptions":1,"briefings":1}`。
+- **推送目前只生成本地信封**：`outbox/YYYY-MM-DD.json` 不会真的发送邮件或 Webhook；`delivery.channel` 是预留的扩展点
+- **trace 只落盘**：UI 目前展示订阅、历史简报和运行结果，没有 trace 回放页面
+- **没有 mock 模式**：需要配置可用的 Anthropic 兼容 API 才能运行 LLM 循环
+- **尚无自动化测试**：下一步可给沙箱路径、工具协议映射和 fetch 容错补 pytest
